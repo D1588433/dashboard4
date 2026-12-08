@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TA1 工作站 Cycle Time Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: Arial, "Noto Sans TC", sans-serif; background:#f3f6fa; margin:0; padding:28px; color:#263445; }
+  .container { max-width:1200px; margin:auto; }
+  h1 { text-align:center; color:#183153; }
+  .card { background:white; padding:22px; margin:18px 0; border-radius:12px; box-shadow:0 3px 12px rgba(0,0,0,.06); }
+  .controls { display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  input, select { padding:10px; border:1px solid #ccd5df; border-radius:6px; max-width:100%; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:16px; }
+  .stat-box { background:#eaf1fa; padding:18px; border-radius:10px; text-align:center; }
+  .stat-box h3 { margin:4px; color:#53677f; font-size:15px; }
+  .stat-box p { font-size:26px; font-weight:bold; color:#183153; margin:12px 0 4px; overflow-wrap:anywhere; }
+  table { width:100%; border-collapse:collapse; margin-top:12px; }
+  th,td { padding:12px; text-align:center; border-bottom:1px solid #e5eaf0; }
+  th { background:#eaf1fa; }
+  tr:hover { background:#f5f8fc; }
+  .highlight { background:#fff0d9; font-weight:bold; }
+  .badge { background:#e67e22; color:white; padding:5px 10px; border-radius:5px; }
+  .chart-container { height:390px; position:relative; }
+  #message { margin-top:12px; color:#315b83; overflow-wrap:anywhere; }
+  .error { color:#b42318 !important; }
+  .note { color:#64748b; font-size:14px; line-height:1.6; }
+  @media(max-width:650px) { body { padding:12px; } .card { padding:15px; } table { font-size:12px; } th,td { padding:8px 4px; } }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>TA1 工作站 Cycle Time Dashboard</h1>
+
+  <div class="card">
+    <h2>① JSON 資料上傳</h2>
+    <input type="file" id="jsonFile" accept=".json,application/json">
+    <p id="message">請上傳 relay JSON 檔案（讀取 groups 底下各組的 ta1_events）。</p>
+    <p class="note">本儀表板只讀取 TA1 加工紀錄，不會使用 TA2、TA3、TA4 或 TA5 資料。</p>
+  </div>
+
+  <div class="card">
+    <h2>② 組別選擇</h2>
+    <div class="controls">
+      <label for="groupSelect">選擇 Group ID：</label>
+      <select id="groupSelect" disabled><option value="">請先上傳 JSON</option></select>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat-box"><h3>分析組別</h3><p id="currentGroup">-</p></div>
+    <div class="stat-box"><h3>工作站數量</h3><p id="stationCount">0</p></div>
+    <div class="stat-box"><h3>有效完成加工次數</h3><p id="totalCount">0</p></div>
+    <div class="stat-box"><h3>平均 CT 最長工作站</h3><p id="longestStation">-</p></div>
+  </div>
+
+  <div class="card">
+    <h2>③ 各工作站平均 Cycle Time</h2>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Station ID</th><th>加工次數</th><th>總加工時間（秒）</th><th>平均 CT（秒）</th><th>排名</th></tr></thead>
+        <tbody id="resultTable"><tr><td colspan="5">尚無資料</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>④ 各工作站平均 CT 比較</h2>
+    <div class="chart-container"><canvas id="ctChart"></canvas></div>
+  </div>
+
+  <div class="card">
+    <h2>⑤ 平均加工時間最長工作站</h2>
+    <h3 id="longestResult">尚無資料</h3>
+    <p id="longestDescription"></p>
+  </div>
+</div>
+
+<script>
+let allEvents = [];
+let chart = null;
+
+const fileInput = document.getElementById("jsonFile");
+const groupSelect = document.getElementById("groupSelect");
+const message = document.getElementById("message");
+
+fileInput.addEventListener("change", function(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      const json = JSON.parse(e.target.result);
+
+      // 此 JSON 的實際結構為 json.groups[group_id].ta1_events
+      if (!json.groups || typeof json.groups !== "object" || Array.isArray(json.groups)) {
+        throw new Error("找不到 groups 物件。請確認上傳的是 relay JSON。");
+      }
+
+      allEvents = [];
+      const groupIds = [];
+
+      for (const [groupKey, groupData] of Object.entries(json.groups)) {
+        if (!groupData || !Array.isArray(groupData.ta1_events)) continue;
+
+        groupIds.push(groupData.group_id ?? groupKey);
+
+        for (const event of groupData.ta1_events) {
+          // 以所在 groups 的 key 作為缺少 group_id 時的備援
+          allEvents.push({
+            ...event,
+            group_id: event.group_id ?? groupData.group_id ?? groupKey
+          });
+        }
+      }
+
+      if (groupIds.length === 0 || allEvents.length === 0) {
+        throw new Error("groups 底下沒有找到任何 ta1_events 陣列。");
+      }
+
+      groupSelect.innerHTML = "";
+      groupIds.forEach(id => {
+        const option = document.createElement("option");
+        option.value = String(id);
+        option.textContent = String(id);
+        groupSelect.appendChild(option);
+      });
+
+      groupSelect.disabled = false;
+      message.classList.remove("error");
+      message.textContent = `讀取成功：找到 ${groupIds.length} 個組別、${allEvents.length} 筆 TA1 紀錄。`;
+      calculateCT();
+
+    } catch (error) {
+      message.classList.add("error");
+      message.textContent = "資料讀取失敗：" + error.message;
+      groupSelect.disabled = true;
+      groupSelect.innerHTML = '<option value="">請重新上傳 JSON</option>';
+      allEvents = [];
+      clearDashboard();
+      console.error(error);
+    }
+  };
+
+  reader.onerror = function() {
+    message.classList.add("error");
+    message.textContent = "檔案讀取失敗，請重新選擇 JSON 檔案。";
+  };
+
+  reader.readAsText(file);
+});
+
+groupSelect.addEventListener("change", calculateCT);
+
+function calculateCT() {
+  const selectedGroup = groupSelect.value;
+  if (!selectedGroup) return;
+
+  const completedEvents = allEvents.filter(item =>
+    String(item.group_id) === selectedGroup &&
+    String(item.status).toUpperCase() === "COMPLETED"
+  );
+
+  const stationData = {};
+  let invalidCount = 0;
+
+  completedEvents.forEach(item => {
+    if (item.station_id === undefined || item.station_id === null) {
+      invalidCount++;
+      return;
+    }
+
+    const start = Date.parse(item.start_time);
+    const finish = Date.parse(item.finish_time);
+
+    if (!Number.isFinite(start) || !Number.isFinite(finish) || finish < start) {
+      invalidCount++;
+      return;
+    }
+
+    const processingTime = (finish - start) / 1000;
+    const station = String(item.station_id);
+
+    if (!stationData[station]) stationData[station] = { totalTime: 0, count: 0 };
+    stationData[station].totalTime += processingTime;
+    stationData[station].count++;
+  });
+
+  const results = Object.entries(stationData).map(([station, data]) => ({
+    station,
+    totalTime: data.totalTime,
+    count: data.count,
+    averageCT: data.totalTime / data.count
+  })).sort((a, b) => b.averageCT - a.averageCT);
+
+  const totalCount = results.reduce((sum, item) => sum + item.count, 0);
+  document.getElementById("currentGroup").textContent = selectedGroup;
+  document.getElementById("stationCount").textContent = results.length;
+  document.getElementById("totalCount").textContent = totalCount;
+
+  const tbody = document.getElementById("resultTable");
+  tbody.innerHTML = "";
+
+  if (results.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5">此組別沒有有效的 COMPLETED 加工紀錄</td></tr>';
+  } else {
+    results.forEach((item, index) => {
+      const row = document.createElement("tr");
+      if (index === 0) row.classList.add("highlight");
+
+      const values = [
+        item.station,
+        String(item.count),
+        item.totalTime.toFixed(2),
+        item.averageCT.toFixed(2)
+      ];
+      values.forEach(value => {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.appendChild(cell);
+      });
+
+      const rankCell = document.createElement("td");
+      if (index === 0) {
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = "最長";
+        rankCell.appendChild(badge);
+      } else {
+        rankCell.textContent = String(index + 1);
+      }
+      row.appendChild(rankCell);
+      tbody.appendChild(row);
+    });
+  }
+
+  if (results.length > 0) {
+    const longest = results[0];
+    document.getElementById("longestStation").textContent = longest.station;
+    document.getElementById("longestResult").textContent = `Station ${longest.station}`;
+    document.getElementById("longestDescription").textContent =
+      `Group ${selectedGroup} 中，Station ${longest.station} 的平均加工時間最長，平均 CT 為 ${longest.averageCT.toFixed(2)} 秒，共完成 ${longest.count} 次加工。`;
+  } else {
+    document.getElementById("longestStation").textContent = "-";
+    document.getElementById("longestResult").textContent = "尚無有效資料";
+    document.getElementById("longestDescription").textContent = "";
+  }
+
+  if (invalidCount > 0) {
+    message.textContent = `目前分析 ${selectedGroup}：${completedEvents.length} 筆 COMPLETED 紀錄，其中 ${invalidCount} 筆因缺少工作站或時間格式無效而未納入計算。`;
+  }
+
+  updateChart(results);
+}
+
+function updateChart(results) {
+  const ctx = document.getElementById("ctChart").getContext("2d");
+  if (chart) chart.destroy();
+
+  chart = new Chart(ctx, {
+    type: "bar",
+    data: {
+      labels: results.map(item => "Station " + item.station),
+      datasets: [{
+        label: "Average CT (seconds)",
+        data: results.map(item => Number(item.averageCT.toFixed(2))),
+        backgroundColor: results.map((item, index) => index === 0 ? "#e67e22" : "#4b83c3"),
+        borderRadius: 6
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: true },
+        tooltip: { callbacks: { label: context => context.parsed.y + " 秒" } }
+      },
+      scales: {
+        y: { beginAtZero: true, title: { display: true, text: "Average CT（秒）" } },
+        x: { title: { display: true, text: "Station ID" } }
+      }
+    }
+  });
+}
+
+function clearDashboard() {
+  ["currentGroup", "longestStation"].forEach(id => document.getElementById(id).textContent = "-");
+  ["stationCount", "totalCount"].forEach(id => document.getElementById(id).textContent = "0");
+  document.getElementById("resultTable").innerHTML = '<tr><td colspan="5">尚無資料</td></tr>';
+  document.getElementById("longestResult").textContent = "尚無資料";
+  document.getElementById("longestDescription").textContent = "";
+  if (chart) { chart.destroy(); chart = null; }
+}
+</script>
+</body>
+</html>
